@@ -95,7 +95,7 @@
       <div class="p-6">
         <div id="apiWarningBanner" class="hidden mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">
           <i class="fa-solid fa-triangle-exclamation text-amber-600 mr-1"></i>
-          <strong>Perhatian Pembangun:</strong> <code></code> masih menggunakan placeholder. Sila kemaskini URL Web App Google Apps Script anda.
+          <strong>Perhatian Pembangun:</strong> <code>API_URL</code> masih menggunakan placeholder. Sila kemaskini URL Web App Google Apps Script anda.
         </div>
 
         <div id="deepLinkLoginNotice" class="hidden mb-4 p-3 rounded-xl bg-sky-50 border border-sky-200 text-sky-800 text-xs font-semibold">
@@ -1068,17 +1068,33 @@
     // API & PENYIMPANAN TEMPATAN (LOCALSTORAGE)
     // =========================================================================
     async function callApi(action, payload = {}, showLoader = true, loaderMsg = 'Memproses data...') {
-      if (API_URL.includes('GANTIKAN_DENGAN')) {
+      if (!API_URL || API_URL.includes('GANTIKAN_DENGAN')) {
         throw new Error('API_URL belum dikonfigurasi. Sila masukkan URL Apps Script anda di index.html.');
       }
       if (showLoader) setLoader(true, loaderMsg);
       try {
-        const res = await fetch(API_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action, ...payload })
-        });
-        const data = await res.json();
+        let res;
+        try {
+          res = await fetch(API_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action, ...payload })
+          });
+        } catch (netErr) {
+          throw new Error('Gagal menghubungi pelayan. Semak sambungan internet atau pastikan Web App Apps Script ditetapkan kepada akses "Anyone".');
+        }
+
+        if (!res.ok) {
+          throw new Error(`Pelayan memulangkan ralat HTTP ${res.status}. Sila semak semula URL deployment Apps Script.`);
+        }
+
+        let data;
+        try {
+          data = await res.json();
+        } catch (parseErr) {
+          throw new Error('Respons pelayan bukan format JSON yang sah. Pastikan deployment Web App Apps Script menggunakan akses "Anyone".');
+        }
+
         if (data.forceLogout) {
           logoutUser(true);
           throw new Error(data.message || 'Sesi tamat.');
@@ -1128,7 +1144,7 @@
     // INISIALISASI & AUTENTIKASI
     // =========================================================================
     document.addEventListener('DOMContentLoaded', () => {
-      if (API_URL.includes('GANTIKAN_DENGAN')) {
+      if (!API_URL || API_URL.includes('GANTIKAN_DENGAN')) {
         document.getElementById('apiWarningBanner').classList.remove('hidden');
       }
 
@@ -1234,11 +1250,18 @@
 
     function applyRoleScopeToFilters() {
       if (!currentUser) return;
+      document.getElementById('dashboardQuickSearch').value = '';
+      document.getElementById('filterTaskSearch').value = '';
+      document.getElementById('filterTaskCategory').value = '';
+      document.getElementById('filterTaskStatus').value = '';
+      selectedQuickBatchId = '';
+
       const distSelect = document.getElementById('filterTaskDistrict');
       if (currentUser.Peranan !== 'Admin') {
         distSelect.value = currentUser.Daerah;
         distSelect.disabled = true;
       } else {
+        distSelect.value = '';
         distSelect.disabled = false;
       }
       onFilterDistrictChange(false);
@@ -1248,6 +1271,7 @@
         clinicSelect.value = currentUser.Klinik;
         clinicSelect.disabled = true;
       } else {
+        clinicSelect.value = '';
         clinicSelect.disabled = false;
       }
     }
@@ -1290,7 +1314,19 @@
       allTasks = [];
       allUsers = [];
       loginLogs = [];
+      currentTab = 'dashboard';
+      selectedQuickBatchId = '';
       selectedAssigneeIds.clear();
+
+      ['dashboardQuickSearch', 'filterTaskSearch', 'filterTaskCategory', 'filterTaskStatus',
+       'filterUserSearch', 'filterUserRole', 'filterLogSearch', 'filterLogSessionType',
+       'filterLogStatus', 'filterLogDate'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+      document.getElementById('loginErrorBox').classList.add('hidden');
+
+      setTaskViewMode('batch');
       document.getElementById('mainApp').classList.add('hidden');
       document.getElementById('loginScreen').classList.remove('hidden');
       document.getElementById('loginPassword').value = '';
@@ -1433,7 +1469,7 @@
       // Senarai Hampir / Melepasi Tarikh Akhir (Belum Selesai, <= 7 hari)
       const upcoming = allTasks
         .filter(t => t.Status !== 'Completed' && getDaysDiffFromToday(t.TarikhAkhir) <= 7)
-        .sort((a, b) => a.TarikhAkhir.localeCompare(b.TarikhAkhir));
+        .sort((a, b) => (a.TarikhAkhir || '9999-12-31').localeCompare(b.TarikhAkhir || '9999-12-31'));
 
       const upEl = document.getElementById('upcomingDeadlinesList');
       if (upcoming.length === 0) {
@@ -1646,7 +1682,10 @@
           const done = g.items.filter(i => i.Status === 'Completed').length;
           const pct = total ? Math.round((done / total) * 100) : 0;
           const isFullyDone = pct === 100;
-          const incompleteDates = g.items.filter(i => i.Status !== 'Completed').map(i => i.TarikhAkhir).sort();
+          const incompleteDates = g.items
+            .filter(i => i.Status !== 'Completed' && i.TarikhAkhir)
+            .map(i => i.TarikhAkhir)
+            .sort();
           const sortDate = incompleteDates[0] || g.TarikhAkhir || '9999-12-31';
           return { ...g, total, done, pct, isFullyDone, sortDate };
         });
@@ -1654,8 +1693,8 @@
         // Susunan automatik: belum 100% (hampir/lewat tarikh akhir) di atas, 100% selesai turun ke bawah sekali
         groups.sort((a, b) => {
           if (a.isFullyDone !== b.isFullyDone) return a.isFullyDone ? 1 : -1;
-          if (!a.isFullyDone) return a.sortDate.localeCompare(b.sortDate);
-          return b.TarikhAkhir.localeCompare(a.TarikhAkhir);
+          if (!a.isFullyDone) return (a.sortDate || '9999-12-31').localeCompare(b.sortDate || '9999-12-31');
+          return (b.TarikhAkhir || '').localeCompare(a.TarikhAkhir || '');
         });
 
         // Butang pilihan pantas kumpulan
@@ -1783,8 +1822,8 @@
           const aDone = a.Status === 'Completed';
           const bDone = b.Status === 'Completed';
           if (aDone !== bDone) return aDone ? 1 : -1;
-          if (!aDone) return a.TarikhAkhir.localeCompare(b.TarikhAkhir);
-          return b.TarikhAkhir.localeCompare(a.TarikhAkhir);
+          if (!aDone) return (a.TarikhAkhir || '9999-12-31').localeCompare(b.TarikhAkhir || '9999-12-31');
+          return (b.TarikhAkhir || '').localeCompare(a.TarikhAkhir || '');
         });
 
         if (sorted.length === 0) {
